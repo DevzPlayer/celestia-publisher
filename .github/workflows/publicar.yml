@@ -1,0 +1,65 @@
+name: Sincronizar e publicar Celestia
+
+# Este repositório só roda o workflow. O código continua em
+# matheussilvacydevs/celestia: a cada hora ele busca a versão mais nova
+# e publica no npm se a versão do package.json ainda não existir lá.
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+  repository_dispatch:
+    types: [publicar]
+
+concurrency:
+  group: publicar-celestia
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Baixar o código da Celestia
+        uses: actions/checkout@v4
+        with:
+          repository: matheussilvacydevs/celestia
+          ref: main
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          registry-url: https://registry.npmjs.org
+
+      - name: Ver se a versão já está no npm
+        id: versao
+        run: |
+          NOME=$(node -p "require('./package.json').name")
+          VERSAO=$(node -p "require('./package.json').version")
+          echo "versao=$VERSAO" >> "$GITHUB_OUTPUT"
+          if npm view "$NOME@$VERSAO" version >/dev/null 2>&1; then
+            echo "$NOME@$VERSAO já publicado, nada a fazer."
+            echo "publicar=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$NOME@$VERSAO ainda não está no npm, vou publicar."
+            echo "publicar=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Instalar dependências
+        if: steps.versao.outputs.publicar == 'true'
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        if: steps.versao.outputs.publicar == 'true'
+        run: npm run build
+
+      - name: Testes
+        if: steps.versao.outputs.publicar == 'true'
+        run: npm test
+
+      - name: Publicar no npm
+        if: steps.versao.outputs.publicar == 'true'
+        run: npm publish --access public --ignore-scripts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

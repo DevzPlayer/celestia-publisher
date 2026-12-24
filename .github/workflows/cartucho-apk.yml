@@ -1,0 +1,116 @@
+name: APK do Cartucho (Unity)
+
+# Este repositório só roda o workflow. O código do jogo fica em
+# matheussilvacydevs/cartucho (privado), pasta unity/. A cada hora ele vê
+# o último commit da main que mexeu em unity/; se ainda não existe a Release
+# "unity-<commit>" no cartucho, gera o APK com o game-ci e publica lá.
+#
+# Segredos (Settings > Secrets and variables > Actions deste repositório):
+#   CARTUCHO_TOKEN  token da conta matheussilvacydevs com acesso ao repo
+#                   cartucho (Contents: Read and write)
+#   UNITY_LICENSE   conteúdo do arquivo Unity_lic.ulf
+#   UNITY_EMAIL     e-mail da conta Unity
+#   UNITY_PASSWORD  senha da conta Unity
+on:
+  schedule:
+    - cron: '43 * * * *'
+  workflow_dispatch:
+    inputs:
+      forcar:
+        description: Gerar de novo mesmo se o APK desse commit já existir
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [cartucho-apk]
+
+concurrency:
+  group: cartucho-apk
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REPO: matheussilvacydevs/cartucho
+
+jobs:
+  verificar:
+    name: Ver se tem versão nova
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.v.outputs.sha }}
+      tag: ${{ steps.v.outputs.tag }}
+      gerar: ${{ steps.v.outputs.gerar }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ secrets.CARTUCHO_TOKEN }}
+          FORCAR: ${{ inputs.forcar }}
+        run: |
+          SHA=$(gh api "repos/$REPO/commits?sha=main&path=unity&per_page=1" --jq '.[0].sha')
+          if [ -z "$SHA" ]; then echo "Não achei commits em unity/ (token certo?)"; exit 1; fi
+          TAG="unity-${SHA:0:7}"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [ "$FORCAR" != "true" ] && gh api "repos/$REPO/releases/tags/$TAG" >/dev/null 2>&1; then
+            echo "APK de $TAG já existe, nada a fazer."
+            echo "gerar=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Vou gerar o APK de $TAG."
+            echo "gerar=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  apk:
+    name: Gerar e publicar o APK
+    needs: verificar
+    if: needs.verificar.outputs.gerar == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Liberar espaço em disco
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+
+      - name: Baixar o código do Cartucho
+        uses: actions/checkout@v4
+        with:
+          repository: matheussilvacydevs/cartucho
+          ref: ${{ needs.verificar.outputs.sha }}
+          token: ${{ secrets.CARTUCHO_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/cache@v4
+        with:
+          path: unity/Library
+          key: Library-Android-${{ hashFiles('unity/Assets/**', 'unity/Packages/**') }}
+          restore-keys: Library-Android-
+
+      - name: Build Android
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: unity
+          unityVersion: 6000.3.30f1
+          targetPlatform: Android
+          androidExportType: androidPackage
+          buildName: Cartucho
+          buildMethod: Cartucho.EditorTools.CartuchoBuild.BuildAndroid
+
+      - name: Publicar no Cartucho (Releases)
+        env:
+          GH_TOKEN: ${{ secrets.CARTUCHO_TOKEN }}
+          TAG: ${{ needs.verificar.outputs.tag }}
+          SHA: ${{ needs.verificar.outputs.sha }}
+        run: |
+          APK=$(ls build/Android/*.apk | head -1)
+          cp "$APK" "Cartucho-$TAG.apk"
+          gh release delete "$TAG" --repo "$REPO" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "$TAG" "Cartucho-$TAG.apk" --repo "$REPO" --target "$SHA" --prerelease \
+            --title "Unity · ${SHA:0:7}" \
+            --notes "APK da versão Unity (prévia), gerado automaticamente a partir do commit $SHA."
